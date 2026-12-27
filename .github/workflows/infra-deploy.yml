@@ -1,0 +1,321 @@
+name: Infrastructure deploy
+run-name: ${{ inputs.request || 'Deploy dev' }}
+
+on:
+  push:
+    branches: [master]
+    paths:
+      - 'infra/**'
+      - '.github/workflows/infra-deploy.yml'
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Environment to deploy
+        type: choice
+        options: [dev]
+        required: true
+      request:
+        description: Optional run name
+        type: string
+      confirm_data_loss:
+        description: Type dev to permit destructive data-store changes
+        type: string
+
+permissions: {}
+env:
+  TF_IN_AUTOMATION: 'true'
+
+jobs:
+  checks:
+    if: github.ref == 'refs/heads/master' && (github.event_name == 'push' || inputs.environment == 'dev')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: infra
+    steps:
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.12'
+      - name: Install Checkov
+        run: python -m pip install checkov==3.2.400
+      - name: Checkov
+        run: checkov -d . --framework terraform --config-file .checkov.yml --download-external-modules false --hard-fail-on ALL -o cli -o sarif --output-file-path "console,$RUNNER_TEMP/iac.sarif"
+      - name: Upload IaC findings
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: security-findings
+          path: ${{ runner.temp }}/iac.sarif
+          if-no-files-found: error
+      - &terraform
+        uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3
+        with:
+          terraform_version: '1.17.3'
+          terraform_wrapper: false
+      - uses: terraform-linters/setup-tflint@90f302c255ef959cbfb4bd10581afecdb7ece3e6 # v4
+        with:
+          tflint_version: v0.59.1
+          cache: false
+      - name: Terraform fmt
+        run: terraform fmt -check -recursive
+      - name: Initialize TFLint rules
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: tflint --init
+      - name: TFLint
+        run: tflint --recursive --config "$PWD/.tflint.hcl"
+      - name: Terraform validate
+        run: |
+          terraform init -backend=false -input=false
+          terraform validate -no-color
+
+  plan:
+    name: Plan dev
+    needs: checks
+    runs-on: ubuntu-latest
+    # Bootstrap dev-plan outside this workflow: Reader on the dev resource group
+    # and Storage Blob Data Reader on the existing tfstate container. The same
+    # grants cover drift and destroy preview. Do not grant Key Vault Secrets User.
+    environment: dev-plan
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      sha256: ${{ steps.fingerprint.outputs.sha256 }}
+    defaults:
+      run:
+        working-directory: infra
+    env: &azure
+      ARM_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+      ARM_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+      ARM_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      ARM_USE_OIDC: 'true'
+      ARM_USE_AZUREAD: 'true'
+      ARM_USE_CLI: 'false'
+      TF_STATE_RESOURCE_GROUP: ${{ vars.TF_STATE_RESOURCE_GROUP }}
+      TF_STATE_STORAGE_ACCOUNT: ${{ vars.TF_STATE_STORAGE_ACCOUNT }}
+    steps:
+      - *checkout
+      - *terraform
+      - name: Initialize Azure state
+        run: &init |
+          : "${ARM_CLIENT_ID:?}" "${ARM_TENANT_ID:?}" "${ARM_SUBSCRIPTION_ID:?}"
+          : "${TF_STATE_RESOURCE_GROUP:?}" "${TF_STATE_STORAGE_ACCOUNT:?}"
+          terraform init -input=false \
+            -backend-config="resource_group_name=$TF_STATE_RESOURCE_GROUP" \
+            -backend-config="storage_account_name=$TF_STATE_STORAGE_ACCOUNT" \
+            -backend-config=container_name=tfstate -backend-config=key=autogpt-dev.tfstate \
+            -backend-config=use_azuread_auth=true -backend-config=use_oidc=true
+      - name: Terraform plan
+        run: |
+          umask 077
+          terraform plan -input=false -lock=false -var-file=dev.tfvars -out=tfplan >"$RUNNER_TEMP/plan.log" 2>&1 || {
+            echo '::error::Could not plan dev; verify read permissions and backend access.'; exit 1;
+          }
+      - name: fingerprint
+        id: fingerprint
+        run: &fingerprint |
+          set -o pipefail
+          umask 077
+          terraform show -json tfplan | python3 -c '
+          import hashlib, json, os, re, sys
+          ignored = {"azurerm_client_config", "aws_caller_identity", "aws_iam_session_context", "google_client_openid_userinfo"}
+          resources = sorted((r for r in json.load(sys.stdin).get("resource_changes", [])
+              if r["mode"] == "managed" and r["type"] not in ignored and r["change"]["actions"] != ["no-op"]),
+              key=lambda r: r["address"])
+          canonical = [{"address": r["address"], **{k: r["change"].get(k)
+              for k in ("actions", "after", "after_unknown", "replace_paths")}} for r in resources]
+          digest = hashlib.sha256(json.dumps(canonical, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+          if "APPROVED_PLAN_SHA256" in os.environ:
+              approved = os.environ["APPROVED_PLAN_SHA256"]
+              if not re.fullmatch(r"[0-9a-f]{64}", approved) or approved != digest:
+                  sys.exit("::error::The saved dev plan does not match the approved plan; nothing was applied.")
+              sys.exit(0)
+
+          def block(value):
+              if isinstance(value, list):
+                  value = value[0] if value else None
+              return value if isinstance(value, dict) else {}
+
+          changes = [{"address": r["address"], "type": r["type"], "actions": r["change"]["actions"]} for r in resources[:500]]
+          facts = []
+          for r in resources:
+              c = r["change"]
+              if not {"create", "update"}.intersection(c["actions"]):
+                  continue
+              a = block(c.get("after"))
+              size = (block(a.get("default_node_pool")).get("vm_size") or a.get("vm_size") or a.get("sku")
+                      or a.get("sku_tier") or a.get("sku_name") or a.get("tier") or a.get("storage_account_type"))
+              switches = {k: a[k] for k in ("public_network_access_enabled", "private_cluster_enabled",
+                  "internet_ingestion_enabled", "internet_query_enabled", "anonymous_pull_enabled",
+                  "https_traffic_only_enabled", "infrastructure_encryption_enabled", "transparent_data_encryption_enabled")
+                  if isinstance(a.get(k), bool)}
+              facts.append({"address": r["address"], "type": r["type"], "region": a.get("location"),
+                            "tags": sorted({k.lower() for k in block(a.get("tags"))}),
+                            "size": block(size).get("name") if isinstance(size, (list, dict)) else size,
+                            "tls": a.get("minimum_tls_version") or a.get("min_tls_version") or a.get("minimal_tls_version"),
+                            "acl": block(a.get("network_acls") or a.get("network_rule_set")).get("default_action"), "switches": switches})
+          with open("plan-changes.json", "w") as report:
+              json.dump({"changes": changes, "facts": facts, "sha256": digest}, report)
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              print(f"sha256={digest}", file=output)
+          '
+      - name: Upload plan changes
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: plan-changes-dev
+          path: infra/plan-changes.json
+          if-no-files-found: error
+      - &cleanup
+        name: Remove local plan material
+        if: ${{ always() }}
+        run: rm -f -- tfplan "$RUNNER_TEMP/plan.log"
+
+  apply:
+    name: Apply dev
+    if: github.ref == 'refs/heads/master'
+    needs: [checks, plan]
+    runs-on: ubuntu-latest
+    environment: dev
+    concurrency:
+      group: infra-mutation-dev
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+    defaults:
+      run:
+        working-directory: infra
+    env: *azure
+    steps:
+      - *checkout
+      - *terraform
+      - name: Initialize Azure state
+        run: *init
+      - name: Replan under the deployment identity
+        run: |
+          umask 077
+          terraform plan -input=false -lock-timeout=5m -var-file=dev.tfvars -out=tfplan >"$RUNNER_TEMP/plan.log" 2>&1 || {
+            echo '::error::Could not replan dev; nothing was applied.'; exit 1;
+          }
+      - name: freeze
+        env:
+          FREEZE_ENVIRONMENT: dev
+          DEPLOY_FREEZE: ${{ vars.DEPLOY_FREEZE }}
+        run: |
+          python3 - <<'PY'
+          import os, re, sys, time
+          raw = os.getenv('DEPLOY_FREEZE', '')
+          env = os.environ['FREEZE_ENVIRONMENT']
+          now = int(time.time())
+          expiry, freezes, openings = None, [], []
+
+          def epoch(value):
+              if not re.fullmatch(r'[0-9]{1,19}', value):
+                  raise ValueError('invalid epoch')
+              return int(value)
+
+          def applies(scope):
+              names = scope.split('|')
+              if scope != '*' and not all(re.fullmatch(r'[A-Za-z0-9_-]+', name) for name in names):
+                  raise ValueError('invalid environment list')
+              return scope == '*' or env in names
+
+          if not raw:
+              sys.exit(0)
+          try:
+              if any(ord(c) < 32 or ord(c) == 127 for c in raw):
+                  raise ValueError('control character')
+              for record in raw.split(';'):
+                  match record.split(','):
+                      case ['until', value] if expiry is None:
+                          expiry = epoch(value)
+                      case ['freeze', scope, start, end, reason] if reason.strip():
+                          start, end = epoch(start), epoch(end)
+                          if start >= end:
+                              raise ValueError('invalid window')
+                          if applies(scope) and start <= now < end:
+                              freezes.append(reason)
+                      case ['open', scope, end, who] if who.strip():
+                          until = epoch(end)
+                          if applies(scope) and now < until:
+                              openings.append(who)
+                      case _:
+                          raise ValueError('invalid record')
+          except ValueError:
+              sys.exit('::error::DEPLOY_FREEZE is unreadable; refusing to change dev.')
+          if expiry is not None and now >= expiry:
+              print('Deployment freeze list is out of date; proceeding.')
+          elif openings:
+              print('Deployment freeze exception granted by: ' + ', '.join(openings))
+          elif freezes:
+              sys.exit('::error::Deployment to dev is frozen: ' + ' | '.join(freezes))
+          PY
+      - name: approved-plan
+        env:
+          APPROVED_PLAN_SHA256: ${{ needs.plan.outputs.sha256 }}
+        run: *fingerprint
+      - name: policies
+        run: |
+          umask 077
+          fail() { echo '::error::Plan policies denied the plan or could not run.'; exit 1; }
+          list="$GITHUB_WORKSPACE/.github/policy/plan.list"
+          if [[ ! -e "$list" && ! -L "$list" ]]; then
+            echo 'No repository plan policy list is configured.'
+            exit 0
+          fi
+          [[ -f "$list" && ! -L "$list" ]] || fail
+          policies=()
+          while IFS= read -r entry || [[ -n "$entry" ]]; do
+            [[ -z "$entry" || "$entry" == \#* ]] && continue
+            [[ "$entry" != /* ]] || fail
+            candidate="$GITHUB_WORKSPACE/$entry"
+            if [[ ! -f "$candidate" ]]; then candidate="$(dirname "$list")/$entry"; fi
+            file=$(realpath -e -- "$candidate") || fail
+            [[ "$file" == "$GITHUB_WORKSPACE/"* && -f "$file" && "$file" == *.rego ]] || fail
+            policies+=(--policy "$file")
+          done < "$list"
+          ((${#policies[@]})) || fail
+          version=0.61.0
+          asset="conftest_${version}_Linux_x86_64.tar.gz"
+          checksums="conftest_${version}_checksums.txt"
+          base="https://github.com/open-policy-agent/conftest/releases/download/v${version}"
+          work=$(mktemp -d) || fail
+          trap 'rm -rf -- "$work"' EXIT
+          curl --proto '=https' --proto-redir '=https' -fsSL "$base/$asset" -o "$work/$asset" || fail
+          curl --proto '=https' --proto-redir '=https' -fsSL "$base/$checksums" -o "$work/$checksums" || fail
+          hash=$(awk -v asset="$asset" '$2 == asset || $2 == "*" asset {print $1}' "$work/$checksums") || fail
+          [[ "$hash" =~ ^[[:xdigit:]]{64}$ ]] || fail
+          (cd "$work" && printf '%s  %s\n' "$hash" "$asset" | sha256sum --check --status && tar -xzf "$asset" conftest) || fail
+          terraform show -json tfplan > "$work/plan.json" || fail
+          "$work/conftest" test "$work/plan.json" --all-namespaces "${policies[@]}" > "$work/results.log" 2>&1 || fail
+      - name: data-loss
+        env:
+          CONFIRM_DATA_LOSS: ${{ inputs.confirm_data_loss }}
+        run: |
+          set -o pipefail
+          terraform show -json tfplan | python3 -c '
+          import json, os, sys
+          stores = {"azurerm_" + name for name in """
+              postgresql_flexible_server postgresql_flexible_server_database mysql_flexible_server mysql_flexible_database
+              mssql_server mssql_database cosmosdb_account cosmosdb_mongo_database redis_cache storage_account storage_container
+              key_vault key_vault_secret servicebus_namespace servicebus_queue eventhub_namespace eventhub managed_disk
+              data_protection_backup_instance_disk data_protection_backup_vault container_registry
+          """.split()}
+          destructive = sorted(r["address"] for r in json.load(sys.stdin).get("resource_changes", [])
+              if r["mode"] == "managed" and r["type"] in stores and "delete" in r["change"]["actions"])
+          if destructive:
+              print("Data stores to delete or replace: " + json.dumps(destructive))
+              if os.getenv("CONFIRM_DATA_LOSS") != "dev":
+                  sys.exit("::error::Set confirm_data_loss to dev in a manual run to authorize these changes.")
+          '
+      - name: Apply the checked plan
+        run: terraform apply -input=false -no-color -lock-timeout=5m tfplan
+      - *cleanup

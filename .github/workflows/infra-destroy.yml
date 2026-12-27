@@ -1,0 +1,220 @@
+name: Infrastructure destroy
+run-name: ${{ inputs.action == 'preview' && 'Preview removal of dev' || 'Remove dev' }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Environment to remove
+        type: choice
+        options: [dev]
+        required: true
+      action:
+        description: Preview or remove the infrastructure
+        type: choice
+        options: [preview, remove]
+        required: true
+      confirm:
+        description: Type dev to authorize permanent removal
+        type: string
+
+permissions: {}
+
+env:
+  TF_IN_AUTOMATION: 'true'
+
+jobs:
+  checks:
+    if: github.ref == 'refs/heads/master' && inputs.environment == 'dev'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/infra-checks.yml
+
+  preview:
+    name: Preview removal of dev
+    if: inputs.action == 'preview'
+    needs: checks
+    runs-on: ubuntu-latest
+    environment: dev-plan
+    permissions:
+      contents: read
+      id-token: write
+    defaults:
+      run:
+        working-directory: infra
+    env: &azure
+      ARM_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+      ARM_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+      ARM_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      ARM_USE_OIDC: 'true'
+      ARM_USE_AZUREAD: 'true'
+      ARM_USE_CLI: 'false'
+      TF_STATE_RESOURCE_GROUP: ${{ vars.TF_STATE_RESOURCE_GROUP }}
+      TF_STATE_STORAGE_ACCOUNT: ${{ vars.TF_STATE_STORAGE_ACCOUNT }}
+    steps:
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - &terraform
+        uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3
+        with:
+          terraform_version: '1.17.3'
+          terraform_wrapper: false
+      - name: Initialize Azure state
+        run: &init |
+          : "${ARM_CLIENT_ID:?}" "${ARM_TENANT_ID:?}" "${ARM_SUBSCRIPTION_ID:?}"
+          : "${TF_STATE_RESOURCE_GROUP:?}" "${TF_STATE_STORAGE_ACCOUNT:?}"
+          terraform init -input=false \
+            -backend-config="resource_group_name=$TF_STATE_RESOURCE_GROUP" \
+            -backend-config="storage_account_name=$TF_STATE_STORAGE_ACCOUNT" \
+            -backend-config=container_name=tfstate -backend-config=key=autogpt-dev.tfstate \
+            -backend-config=use_azuread_auth=true -backend-config=use_oidc=true
+      - name: Terraform destroy plan (read-only)
+        run: |
+          umask 077
+          if ! terraform plan -destroy -lock=false -input=false -no-color -var-file=dev.tfvars -out=tfplan >"$RUNNER_TEMP/destroy.log" 2>&1; then
+            echo '::error::Could not preview removal; check Terraform state access and Azure read permissions.'
+            exit 1
+          fi
+      - name: fingerprint
+        run: &report |
+          set -o pipefail
+          umask 077
+          terraform show -json tfplan | python3 -c '
+          import hashlib, json, os, sys
+          identity_types = {"azurerm_client_config", "aws_caller_identity", "aws_iam_session_context", "google_client_openid_userinfo"}
+          plan = json.load(sys.stdin)
+          resources = sorted((r for r in plan.get("resource_changes", [])
+              if r["mode"] == "managed" and r["type"] not in identity_types
+              and r["change"]["actions"] != ["no-op"]), key=lambda r: r["address"])
+          canonical = [{"address": r["address"], **{key: r["change"].get(key)
+              for key in ("actions", "after", "after_unknown", "replace_paths")}} for r in resources]
+          digest = hashlib.sha256(json.dumps(canonical, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+          changes = [{"address": r["address"], "type": r["type"], "actions": r["change"]["actions"]} for r in resources[:500]]
+          with open("plan-changes.json", "w") as report:
+              json.dump({"changes": changes, "facts": [], "sha256": digest}, report)
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
+              print("### Dev resources planned for removal", file=summary)
+              deleted = [json.dumps(r["address"]).replace("<", "&lt;").replace(">", "&gt;").replace("`", "&#96;")
+                         for r in resources if "delete" in r["change"]["actions"]]
+              for address in deleted[:500]:
+                  print(f"- `{address}`", file=summary)
+              if not deleted:
+                  print("No managed resources are planned for removal.", file=summary)
+              elif len(deleted) > 500:
+                  print(f"Showing the first 500 of {len(deleted)} resources.", file=summary)
+          '
+      - &artifact
+        name: Upload removal plan changes
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: plan-changes-dev
+          path: infra/plan-changes.json
+          if-no-files-found: error
+      - &cleanup
+        name: Remove local plan material
+        if: ${{ always() }}
+        run: rm -f -- tfplan "$RUNNER_TEMP/destroy.log"
+
+  remove:
+    name: Remove dev
+    if: inputs.action == 'remove' && github.ref == 'refs/heads/master'
+    needs: checks
+    runs-on: ubuntu-latest
+    environment: dev
+    concurrency:
+      group: infra-mutation-dev
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+    defaults:
+      run:
+        working-directory: infra
+    env: *azure
+    steps:
+      - name: Confirm removal
+        env:
+          CONFIRM: ${{ inputs.confirm }}
+        run: |
+          if [[ "$CONFIRM" != dev ]]; then
+            echo '::error::Removing dev is permanent. Set confirm to dev; nothing was removed.'
+            exit 1
+          fi
+        working-directory: .
+      - name: freeze
+        working-directory: .
+        env:
+          FREEZE_ENVIRONMENT: dev
+          DEPLOY_FREEZE: ${{ vars.DEPLOY_FREEZE }}
+        run: |
+          python3 - <<'PY'
+          import os, re, sys, time
+          raw = os.getenv('DEPLOY_FREEZE', '')
+          env = os.environ['FREEZE_ENVIRONMENT']
+          now = int(time.time())
+          expiry, freezes, openings = None, [], []
+
+          def epoch(value):
+              if not re.fullmatch(r'[0-9]{1,19}', value):
+                  raise ValueError('invalid epoch')
+              return int(value)
+
+          def applies(scope):
+              names = scope.split('|')
+              if scope != '*' and not all(re.fullmatch(r'[A-Za-z0-9_-]+', name) for name in names):
+                  raise ValueError('invalid environment list')
+              return scope == '*' or env in names
+
+          if not raw:
+              sys.exit(0)
+          try:
+              if any(ord(c) < 32 or ord(c) == 127 for c in raw):
+                  raise ValueError('control character')
+              for record in raw.split(';'):
+                  fields = record.split(',')
+                  match fields:
+                      case ['until', value] if expiry is None:
+                          expiry = epoch(value)
+                      case ['freeze', scope, start, end, reason] if reason.strip():
+                          start, end = epoch(start), epoch(end)
+                          if start >= end:
+                              raise ValueError('invalid freeze window')
+                          if applies(scope) and start <= now < end:
+                              freezes.append(reason)
+                      case ['open', scope, end, who] if who.strip():
+                          until = epoch(end)
+                          if applies(scope) and now < until:
+                              openings.append(who)
+                      case _:
+                          raise ValueError('invalid record')
+          except ValueError:
+              print('::error::DEPLOY_FREEZE is unreadable; refusing to change dev.')
+              sys.exit(1)
+          if expiry is not None and now >= expiry:
+              print('Deployment freeze list is out of date; proceeding.')
+          elif openings:
+              print('Deployment freeze exception granted by: ' + ', '.join(openings))
+          elif freezes:
+              print('::error::Removal of dev is frozen: ' + ' | '.join(freezes))
+              sys.exit(1)
+          PY
+      - *checkout
+      - *terraform
+      - name: Initialize Azure state
+        run: *init
+      - name: Save the removal plan
+        run: |
+          umask 077
+          if ! terraform plan -destroy -lock-timeout=5m -input=false -no-color -var-file=dev.tfvars -out=tfplan >"$RUNNER_TEMP/destroy.log" 2>&1; then
+            echo '::error::Could not save the removal plan; nothing was removed.'
+            exit 1
+          fi
+      - name: fingerprint
+        run: *report
+      - *artifact
+      - name: Apply checked removal plan
+        run: terraform apply -input=false -no-color -lock-timeout=5m tfplan
+      - *cleanup

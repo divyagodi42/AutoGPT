@@ -1,0 +1,72 @@
+name: Infrastructure checks
+
+on:
+  pull_request:
+  workflow_call:
+
+permissions: {}
+
+jobs:
+  checks:
+    name: Check Terraform and scan IaC
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: infra
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3
+        with:
+          terraform_version: '1.17.3'
+          terraform_wrapper: false
+      - uses: terraform-linters/setup-tflint@90f302c255ef959cbfb4bd10581afecdb7ece3e6 # v4
+        with:
+          tflint_version: v0.59.1
+          cache: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.12'
+      - name: Terraform fmt
+        run: terraform fmt -check -recursive
+      - name: Initialize TFLint rules
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: tflint --init
+      - name: TFLint
+        run: tflint --recursive --config "$PWD/.tflint.hcl"
+      - name: Initialize Terraform without the backend
+        run: terraform init -backend=false -input=false
+      - name: Terraform validate
+        run: terraform validate -no-color
+      - name: Install Checkov
+        if: ${{ !cancelled() }}
+        run: python -m pip install 'checkov==3.2.400'
+      - name: Checkov
+        if: ${{ !cancelled() }}
+        run: >-
+          checkov --directory . --framework terraform --config-file .checkov.yml
+          --download-external-modules false --hard-fail-on ALL
+          --output cli --output sarif --output-file-path "console,$RUNNER_TEMP/iac.sarif"
+      - name: Upload IaC findings
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: security-findings
+          path: ${{ runner.temp }}/iac.sarif
+          if-no-files-found: error
+
+  pr-plan:
+    name: Terraform plan (dev)
+    # Replace this job with an isolated read-only planner before enabling it for PRs.
+    if: ${{ false }}
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Require trusted PR planning
+        run: |
+          echo '::error::Dev PR planning is blocked: there is no isolated trusted executor for PR Terraform with read-only Azure credentials and protected state. No credentials were requested.'
+          exit 1
