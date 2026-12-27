@@ -1,0 +1,165 @@
+name: Infrastructure drift
+run-name: ${{ inputs.request || 'Check dev infrastructure drift' }}
+
+on:
+  schedule:
+    - cron: '23 * * * *'
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Environment to check
+        type: choice
+        options: [dev]
+        required: true
+      request:
+        description: Optional run name
+        type: string
+      discard:
+        description: Azure resource ID requested for discard
+        type: string
+      events:
+        description: Request Event Grid drift notifications
+        type: boolean
+        default: false
+
+permissions: {}
+
+env:
+  TF_IN_AUTOMATION: 'true'
+
+jobs:
+  requested-action:
+    name: Validate requested dev mutation
+    if: github.ref == 'refs/heads/master' && github.event_name == 'workflow_dispatch' && inputs.environment == 'dev' && (inputs.discard != '' || inputs.events)
+    runs-on: ubuntu-latest
+    environment: dev
+    concurrency:
+      group: infra-mutation-dev
+      cancel-in-progress: false
+    permissions: {}
+    steps:
+      - name: Reject unavailable drift mutations
+        env:
+          REQUEST_DISCARD: ${{ inputs.discard != '' }}
+          REQUEST_EVENTS: ${{ inputs.events }}
+        run: |
+          if [[ "$REQUEST_DISCARD" == true ]]; then
+            echo '::error::Discard is disabled: no approved Terraform-only deletion path can prove the resource is unmanaged and in scope. Nothing was deleted.'
+          fi
+          if [[ "$REQUEST_EVENTS" == true ]]; then
+            echo '::error::Event Grid delivery is disabled: there is no approved Terraform resource or authorized webhook configuration that keeps the delivery key out of state.'
+          fi
+          exit 1
+
+  drift:
+    name: Check dev drift
+    needs: requested-action
+    if: ${{ !cancelled() && needs.requested-action.result == 'skipped' && github.ref == 'refs/heads/master' && (github.event_name == 'schedule' || inputs.environment == 'dev') }}
+    runs-on: ubuntu-latest
+    environment: dev-plan
+    permissions:
+      contents: read
+      id-token: write
+    defaults:
+      run:
+        working-directory: infra
+    env:
+      ARM_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+      ARM_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+      ARM_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      ARM_USE_OIDC: 'true'
+      ARM_USE_AZUREAD: 'true'
+      ARM_USE_CLI: 'false'
+      TF_STATE_RESOURCE_GROUP: ${{ vars.TF_STATE_RESOURCE_GROUP }}
+      TF_STATE_STORAGE_ACCOUNT: ${{ vars.TF_STATE_STORAGE_ACCOUNT }}
+      RESOURCE_GROUP: rg-autogpt-dev-eus-001
+      AZURE_CORE_OUTPUT: none
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3
+        with:
+          terraform_version: '1.17.3'
+          terraform_wrapper: false
+      - name: Initialize Azure state
+        run: |
+          : "${ARM_CLIENT_ID:?}" "${ARM_TENANT_ID:?}" "${ARM_SUBSCRIPTION_ID:?}"
+          : "${TF_STATE_RESOURCE_GROUP:?}" "${TF_STATE_STORAGE_ACCOUNT:?}"
+          terraform init -input=false \
+            -backend-config="resource_group_name=$TF_STATE_RESOURCE_GROUP" \
+            -backend-config="storage_account_name=$TF_STATE_STORAGE_ACCOUNT" \
+            -backend-config=container_name=tfstate -backend-config=key=autogpt-dev.tfstate \
+            -backend-config=use_azuread_auth=true -backend-config=use_oidc=true
+      - name: Terraform refresh-only plan
+        run: |
+          umask 077
+          if ! terraform plan -refresh-only -input=false -no-color -lock=false -var-file=dev.tfvars -out=tfplan >"$RUNNER_TEMP/drift-plan.log" 2>&1; then
+            echo '::error::Could not complete the refresh-only plan; verify read access to dev and its state.'
+            exit 1
+          fi
+      - name: Sign in for resource inventory
+        uses: azure/login@514eba5804f0f7e4d1ff10eb33856fe14bc5f3f2 # v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - name: Report redacted drift and inventory
+        run: |
+          umask 077
+          az resource list --subscription "$ARM_SUBSCRIPTION_ID" --resource-group "$RESOURCE_GROUP" --only-show-errors \
+            --query '[].{id:id,name:name,type:type,location:location,resourceGroup:resourceGroup,createdBy:systemData.createdBy,lastModifiedBy:systemData.lastModifiedBy}' \
+            --output json > "$RUNNER_TEMP/infra-inventory.json"
+          python3 - <<'PY'
+          import json, os, subprocess
+          from pathlib import Path
+
+          def show(*args):
+              result = subprocess.run(['terraform', 'show', '-json', *args], capture_output=True, check=True)
+              return json.loads(result.stdout or '{}')
+
+          def walk(module):
+              yield from (r for r in module.get('resources', []) if r['mode'] == 'managed')
+              for child in module.get('child_modules', []):
+                  yield from walk(child)
+
+          def attrs(value):
+              return value if isinstance(value, dict) else {}
+
+          plan = show('tfplan')
+          state = show()
+          managed = list(walk(state.get('values', {}).get('root_module', {})))
+          # Resolve the deployment principal from its contracted AKS RBAC grant,
+          # not from the dev-plan identity used to observe drift.
+          aks_ids = {attrs(r.get('values')).get('id', '').lower() for r in managed if r['type'] == 'azurerm_kubernetes_cluster'}
+          pipeline = sorted({v['principal_id'] for r in managed if r['type'] == 'azurerm_role_assignment'
+                             for v in [attrs(r.get('values'))] if v.get('role_definition_name') == 'Azure Kubernetes Service RBAC Cluster Admin'
+                             and (v.get('scope') or '').lower() in aks_ids and v.get('principal_id')})
+          drift = []
+          for resource in sorted(plan.get('resource_drift', []), key=lambda r: r['address']):
+              change = resource['change']
+              before, after = attrs(change.get('before')), attrs(change.get('after'))
+              changed = sorted(k for k in before.keys() | after.keys() if k not in before or k not in after or before[k] != after[k])
+              drift.append({**{k: resource.get(k) for k in ('address', 'mode', 'type', 'module_address')},
+                            'change': {'actions': change['actions'], 'before': {'id': before.get('id')}, 'changed': changed}})
+          report = {
+              'drift_check': 1, 'tool': 'terraform', 'cloud': 'azure', 'pipeline': pipeline,
+              'state': {'resource_drift': drift, 'prior_state': {'values': {'root_module': {'resources': [
+                  {'mode': r['mode'], 'values': {'id': attrs(r.get('values')).get('id')}} for r in managed
+              ]}}}},
+              'inventory': json.loads((Path(os.environ['RUNNER_TEMP']) / 'infra-inventory.json').read_text()),
+          }
+          Path('drift.json').write_text(json.dumps(report) + '\n')
+          if drift:
+              print(f'::warning::{len(drift)} changes outside terraform in dev')
+          PY
+      - name: Upload drift report
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: drift-dev
+          path: infra/drift.json
+          if-no-files-found: error
+      - name: Remove local plan material
+        if: ${{ always() }}
+        run: rm -f -- tfplan "$RUNNER_TEMP/drift-plan.log" "$RUNNER_TEMP/infra-inventory.json"
